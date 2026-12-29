@@ -174,13 +174,14 @@ if [[ "$SIGN_IDENTITY" == Developer\ ID* ]]; then
   IS_DEVELOPER_ID=true
 fi
 
-if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "$SIGN_IDENTITY"; then
-  echo "==> codesigning DMG with '$SIGN_IDENTITY'"
-  if [ "$IS_DEVELOPER_ID" = true ]; then
+if [ "$IS_DEVELOPER_ID" = true ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "$SIGN_IDENTITY"; then
+    echo "==> codesigning DMG with '$SIGN_IDENTITY'"
     codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_PATH"
-  else
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$DMG_PATH" || true
   fi
+elif security find-identity -p codesigning 2>/dev/null | grep -Fq "$SIGN_IDENTITY"; then
+  echo "==> codesigning DMG with '$SIGN_IDENTITY'"
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$DMG_PATH" || true
 fi
 
 SHOULD_NOTARIZE=false

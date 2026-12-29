@@ -1,0 +1,24 @@
+[package]
+name = "language-switcher"
+version = "2.0.0"
+edition = "2024"
+description = "Lightweight macOS menu-bar app that fixes text typed in the wrong keyboard layout (EN <-> RU) with a single Option tap"
+
+[lib]
+name = "language_switcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "LanguageSwitcher"
+path = "src/main.rs"
+
+[dependencies]
+unicode-segmentation = "1.12"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = false

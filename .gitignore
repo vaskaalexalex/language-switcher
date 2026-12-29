@@ -1,11 +1,8 @@
 .DS_Store
+target/
 .build/
 build/
 dist/
-.swiftpm/
-Package.resolved
-*.xcodeproj
-DerivedData/
 Resources/AppIcon.iconset/
 .sparkle/
 .serena/

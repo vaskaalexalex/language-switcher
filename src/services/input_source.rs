@@ -106,7 +106,7 @@ fn refresh_cache() {
     guard.ru = found_ru;
 }
 
-fn current_language_prefix() -> Option<String> {
+pub fn current_language_prefix() -> Option<String> {
     let current = CfOwned::from_create(unsafe { TISCopyCurrentKeyboardInputSource() })?;
     let langs = languages_of(current.as_ptr());
     langs.first().map(|l| language_prefix(l).to_string())

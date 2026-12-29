@@ -1,5 +1,12 @@
 use language_switcher::macos::cf::CFRange;
-use language_switcher::services::{diagnostics, frontmost_app, installer, logger, preferences, updater};
+use language_switcher::services::{
+    clipboard_history, diagnostics, frontmost_app, installer, logger, preferences, updater,
+};
+use language_switcher::services::preferences::{AutoReplaceRule, MenuBarStyle};
+use language_switcher::text::auto_switch::should_auto_switch;
+use language_switcher::text::case_and_translit::{
+    fix_caps_word, invert_or_cycle_case, transliterate,
+};
 use language_switcher::text::layout_converter::convert;
 use language_switcher::text::replacer::{
     AxWriteOutcome, ConversionSummary, PasteSelectionSource, ReplacementOutcome,
@@ -10,7 +17,7 @@ use language_switcher::text::replacer::{
     selection_token_target, should_retry_paste, snippet, synth_selection_outcome,
     synth_selection_steps, utf16_len,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 
 fn expect_token(actual: Option<TokenTarget>, start: isize, length: isize, expected_snippet: &str) {
@@ -664,4 +671,199 @@ fn updater_and_installer_helpers_tests() {
         Some("/Volumes/LanguageSwitcher 2.0.0".to_string())
     );
     assert_eq!(installer::volume_prefix("/Applications/LanguageSwitcher.app"), None);
+}
+
+#[test]
+fn fix_caps_word_tests() {
+    assert_eq!(fix_caps_word("пРИВЕТ").as_deref(), Some("Привет"));
+    assert_eq!(fix_caps_word("hELLO").as_deref(), Some("Hello"));
+    assert_eq!(fix_caps_word("ПРивет").as_deref(), Some("Привет"));
+    assert_eq!(fix_caps_word("HEllo").as_deref(), Some("Hello"));
+    assert_eq!(fix_caps_word("Привет"), None);
+    assert_eq!(fix_caps_word("привет"), None);
+    assert_eq!(fix_caps_word("HTTP"), None);
+    assert_eq!(fix_caps_word("iPhone"), None);
+    assert_eq!(fix_caps_word("macOS"), None);
+    assert_eq!(fix_caps_word("a"), None);
+}
+
+#[test]
+fn invert_or_cycle_case_tests() {
+    assert_eq!(invert_or_cycle_case("пРИВЕТ"), "Привет");
+    assert_eq!(invert_or_cycle_case("ПРивет"), "Привет");
+    assert_eq!(invert_or_cycle_case("ПРИВЕТ"), "привет");
+    assert_eq!(invert_or_cycle_case("привет"), "ПРИВЕТ");
+    assert_eq!(invert_or_cycle_case("Привет"), "привет");
+    assert_eq!(invert_or_cycle_case("HELLO"), "hello");
+    assert_eq!(invert_or_cycle_case("hello"), "HELLO");
+    assert_eq!(invert_or_cycle_case("aBcD"), "AbCd");
+    assert_eq!(invert_or_cycle_case(""), "");
+}
+
+#[test]
+fn transliterate_bidirectional_tests() {
+    assert_eq!(transliterate("привет"), "privet");
+    assert_eq!(transliterate("Привет"), "Privet");
+    assert_eq!(transliterate("ПРИВЕТ"), "PRIVET");
+    assert_eq!(transliterate("хорошо"), "khorosho");
+    assert_eq!(transliterate("Щука"), "Shchuka");
+    assert_eq!(transliterate("ЩУКА"), "SHCHUKA");
+    assert_eq!(transliterate("ёлка"), "yolka");
+    assert_eq!(transliterate("privet"), "привет");
+    assert_eq!(transliterate("Privet"), "Привет");
+    assert_eq!(transliterate("shchuka"), "щука");
+    assert_eq!(transliterate("khorosho"), "хорошо");
+    assert_eq!(transliterate("zhizn"), "жизн");
+}
+
+#[test]
+fn auto_switch_detects_wrong_layout_en_to_ru() {
+    let cases = [
+        ("ghbdtn", "привет"),
+        ("rfr", "как"),
+        ("xnj", "что"),
+        ("gjxtve", "почему"),
+        ("[jhjij", "хорошо"),
+        ("e,hfk", "убрал"),
+        ("'nj", "это"),
+        ("cgfcb,j", "спасибо"),
+        ("lj,hsq", "добрый"),
+        ("pltcm", "здесь"),
+        ("vtyz", "меня"),
+        ("nhtlf", "треда"),
+        ("rjhjxt", "короче"),
+        ("gjghfdb", "поправи"),
+        (",sk", "был"),
+        ("yf", "на"),
+        ("lf", "да"),
+        ("gj", "по"),
+        ("e,рал", "убрал"),
+        ("Ghbdtn.", "Привет."),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            should_auto_switch(input, &[]).as_deref(),
+            Some(expected),
+            "expected {input:?} -> {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn auto_switch_detects_wrong_layout_ru_to_en() {
+    let cases = [
+        ("руддщ", "hello"),
+        ("цщкдв", "world"),
+        ("дшму", "live"),
+        ("акщь", "from"),
+        ("шмфт", "ivan"),
+        ("ыгзз", "supp"),
+        ("сдфгву", "claude"),
+        ("знерщт", "python"),
+        ("пше", "git"),
+        ("яшп", "zig"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            should_auto_switch(input, &[]).as_deref(),
+            Some(expected),
+            "expected {input:?} -> {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn auto_switch_does_not_false_positive_on_real_words() {
+    let english = [
+        "hello", "world", "switch", "rust", "cargo", "async", "await", "println", "format",
+        "struct", "github", "commit", "merge", "branch", "deploy", "staging", "config", "build",
+        "debug", "release", "string", "option", "result", "thread", "mutex", "clipboard",
+        "window", "button", "settings", "update", "check", "don't", "it's", "can't", "we're",
+        "https://example.com", "user@mail.com", "v2.0.0", "src/main.rs", "foo.ts", "TODO", "HTTP",
+        "JSON", "API", "SQL", "SSH", "JWT", "PR", "MR", "QA", "OK", "UI", "in", "on", "to", "of",
+        "at", "is", "it", "do", "go", "no", "so", "we", "he", "me", "by", "my", "up", "us", "or",
+        "as", "if", "an", "am", "be", "the", "and", "for", "with", "that", "this", "from", "have",
+        "will", "your", "more", "when", "make", "like", "time", "just", "know", "take", "into",
+        "year", "good", "some", "could", "them", "other", "than", "then", "now", "look", "only",
+        "come", "over", "think", "also", "back", "after", "work", "first", "well", "even", "want",
+        "segment", "algorithm", "keyboard", "markdown", "exchange", "cycle", "oxygen", "puzzle",
+        "edge", "budget", "widget", "watch", "patch", "submit", "obvious", "husband", "tuesday",
+        "breakdown", "background", "breakfast", "bookmark", "desktop", "crowd", "awkward",
+        "growth", "maybe", "hybrid", "exhibit", "exhaust", "everyday", "hydro", "faithful",
+        "technology", "months", "paths", "advance", "advice", "admin", "admit", "midnight",
+        "little", "between", "network", "software", "input", "invite", "convert", "platform",
+        "statement", "partner", "witness", "three", "through", "chrome",
+    ];
+    for word in english {
+        assert_eq!(
+            should_auto_switch(word, &[]),
+            None,
+            "false positive on English word {word:?}"
+        );
+    }
+
+    let russian = [
+        "привет", "мир", "хорошо", "спасибо", "пожалуйста", "сегодня", "завтра", "работать",
+        "проверить", "обновить", "настройки", "перевести", "раскладка", "клавиатура", "сообщение",
+        "задача", "релиз", "ветка", "мерж", "стейдж", "прод", "рука", "мука", "время", "деньги",
+        "люди", "место", "дело", "слово", "дом", "год", "раз", "два", "три", "что", "как", "где",
+        "когда", "почему", "если", "или", "для", "при", "про", "без", "под", "над", "вот", "так",
+        "тут", "там", "уже", "ещё", "все", "всё", "это", "быть", "может", "нужно", "можно",
+        "экран", "элемент", "этап", "эфир", "быстро", "удобно", "просто", "сделать", "потом",
+        "после", "перед", "между", "через", "очень", "только", "сейчас", "теперь", "всегда",
+    ];
+    for word in russian {
+        assert_eq!(
+            should_auto_switch(word, &[]),
+            None,
+            "false positive on Russian word {word:?}"
+        );
+    }
+}
+
+#[test]
+fn auto_switch_respects_user_exceptions() {
+    let exc = vec!["ghbdtn".to_string(), "руддщ".to_string()];
+    assert_eq!(should_auto_switch("ghbdtn", &exc), None);
+    assert_eq!(should_auto_switch("GHBDTN", &exc), None);
+    assert_eq!(should_auto_switch("руддщ", &exc), None);
+}
+
+#[test]
+fn auto_replace_and_menu_bar_style_defaults_tests() {
+    assert_eq!(MenuBarStyle::from_str(""), MenuBarStyle::Icon);
+    assert_eq!(MenuBarStyle::from_str("icon"), MenuBarStyle::Icon);
+    assert_eq!(MenuBarStyle::from_str("text"), MenuBarStyle::Text);
+    assert_eq!(MenuBarStyle::from_str("flag"), MenuBarStyle::Flag);
+
+    let rules = vec![
+        AutoReplaceRule {
+            trigger: "спс".to_string(),
+            replacement: "Спасибо!".to_string(),
+        },
+        AutoReplaceRule {
+            trigger: "дд".to_string(),
+            replacement: "Добрый день!".to_string(),
+        },
+    ];
+    let encoded = preferences::encode_auto_replace_rules(&rules);
+    let decoded = preferences::decode_auto_replace_rules(&encoded);
+    assert_eq!(decoded, rules);
+}
+
+#[test]
+fn clipboard_history_deduplication_and_preview_tests() {
+    let mut items = VecDeque::new();
+    clipboard_history::record_into(&mut items, "first".to_string());
+    clipboard_history::record_into(&mut items, "second".to_string());
+    clipboard_history::record_into(&mut items, "first".to_string());
+    clipboard_history::record_into(&mut items, "   ".to_string());
+    assert_eq!(
+        items.into_iter().collect::<Vec<_>>(),
+        vec!["first".to_string(), "second".to_string()]
+    );
+
+    assert_eq!(clipboard_history::preview_label("line1\nline2\tval"), "line1 line2 val");
+    let long = "a".repeat(60);
+    assert_eq!(clipboard_history::preview_label(&long).chars().count(), 46);
 }

@@ -1,11 +1,11 @@
-use crate::hotkey::HotkeyMonitor;
+use crate::hotkey::{HotkeyAction, HotkeyMonitor};
 use crate::macos::{appkit, ax};
 use crate::macos::objc::{
     AutoreleasePool, Id, NIL, YES, class_addMethod, cls, msg0, msg1, msg5, objc_allocateClassPair,
-    objc_registerClassPair, retain, sel,
+    objc_registerClassPair, release, retain, sel,
 };
-use crate::services::{installer, logger, preferences};
-use crate::text::replacer;
+use crate::services::{clipboard_history, installer, logger, preferences};
+use crate::text::replacer::{self, ConversionMode};
 use crate::ui::{onboarding, settings, status_item};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 struct AppState {
     hotkey_monitor: Option<HotkeyMonitor>,
     permission_timer: Id,
+    clipboard_timer: Id,
     delegate: Id,
 }
 
@@ -22,6 +23,7 @@ thread_local! {
         RefCell::new(AppState {
             hotkey_monitor: None,
             permission_timer: NIL,
+            clipboard_timer: NIL,
             delegate: NIL,
         })
     };
@@ -48,6 +50,12 @@ fn delegate_class() -> Id {
             c,
             sel(c"pollPermissionTimer:"),
             poll_permission_timer as *const c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            c,
+            sel(c"pollClipboardTimer:"),
+            poll_clipboard_timer as *const c_void,
             c"v@:@".as_ptr(),
         );
         objc_registerClassPair(c);
@@ -81,12 +89,18 @@ extern "C" fn did_finish_launching(_this: Id, _cmd: Id, _notif: Id) {
     preferences::seed_defaults_if_needed();
 
     status_item::install(status_item::StatusCallbacks {
-        on_convert: perform_conversion,
+        on_convert: || handle_action(HotkeyAction::ConvertWord),
+        on_convert_line: || handle_action(HotkeyAction::ConvertLine),
+        on_invert_case: || handle_action(HotkeyAction::InvertCase),
+        on_transliterate: || handle_action(HotkeyAction::Transliterate),
+        on_convert_clipboard: || handle_action(HotkeyAction::ConvertClipboard),
         on_open_settings: settings::open,
         on_open_accessibility: open_accessibility_settings,
         on_quit: appkit::terminate_app,
         is_running: is_hotkey_running,
     });
+
+    sync_clipboard_timer();
 
     if !try_start_hotkey_monitoring() {
         let _ = ax::is_trusted(true);
@@ -100,6 +114,7 @@ extern "C" fn did_finish_launching(_this: Id, _cmd: Id, _notif: Id) {
 
 extern "C" fn will_terminate(_this: Id, _cmd: Id, _notif: Id) {
     stop_permission_polling();
+    stop_clipboard_timer();
     APP_STATE.with(|s| {
         if let Some(mut m) = s.borrow_mut().hotkey_monitor.take() {
             m.stop();
@@ -114,6 +129,58 @@ extern "C" fn poll_permission_timer(_this: Id, _cmd: Id, _timer: Id) {
     }
 }
 
+extern "C" fn poll_clipboard_timer(_this: Id, _cmd: Id, _timer: Id) {
+    clipboard_history::poll_once();
+}
+
+pub fn sync_clipboard_timer() {
+    if preferences::clipboard_history() {
+        start_clipboard_timer();
+    } else {
+        stop_clipboard_timer();
+    }
+}
+
+fn start_clipboard_timer() {
+    let already_running = APP_STATE.with(|s| !s.borrow().clipboard_timer.is_null());
+    if already_running {
+        return;
+    }
+    let delegate = APP_STATE.with(|s| s.borrow().delegate);
+    if delegate.is_null() {
+        return;
+    }
+    unsafe {
+        let timer: Id = msg5(
+            cls(c"NSTimer"),
+            sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
+            1.0_f64,
+            delegate,
+            sel(c"pollClipboardTimer:"),
+            NIL,
+            YES,
+        );
+        APP_STATE.with(|s| {
+            s.borrow_mut().clipboard_timer = retain(timer);
+        });
+    }
+}
+
+fn stop_clipboard_timer() {
+    let timer = APP_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let t = st.clipboard_timer;
+        st.clipboard_timer = NIL;
+        t
+    });
+    if !timer.is_null() {
+        unsafe {
+            let _: () = msg0(timer, sel(c"invalidate"));
+            release(timer);
+        }
+    }
+}
+
 fn is_hotkey_running() -> bool {
     APP_STATE.with(|s| s.borrow().hotkey_monitor.is_some())
 }
@@ -122,7 +189,7 @@ fn try_start_hotkey_monitoring() -> bool {
     if is_hotkey_running() {
         return true;
     }
-    match HotkeyMonitor::start(perform_conversion) {
+    match HotkeyMonitor::start(handle_action) {
         Ok(monitor) => {
             APP_STATE.with(|s| {
                 s.borrow_mut().hotkey_monitor = Some(monitor);
@@ -170,7 +237,7 @@ fn stop_permission_polling() {
     if !timer.is_null() {
         unsafe {
             let _: () = msg0(timer, sel(c"invalidate"));
-            crate::macos::objc::release(timer);
+            release(timer);
         }
     }
 }
@@ -187,9 +254,15 @@ fn open_accessibility_settings() {
     appkit::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
-fn perform_conversion() {
+fn handle_action(action: HotkeyAction) {
     if !preferences::is_enabled() {
         logger::info("Disabled, ignoring");
+        return;
+    }
+
+    if matches!(action, HotkeyAction::ConvertClipboard) {
+        let frontmost = appkit::frontmost_app_info();
+        replacer::dispatch_job(frontmost, ConversionMode::ConvertClipboard);
         return;
     }
 
@@ -201,5 +274,25 @@ fn perform_conversion() {
         return;
     }
 
-    replacer::convert_current_text_or_last_word(frontmost);
+    let mode = match action {
+        HotkeyAction::ConvertWord => ConversionMode::Layout,
+        HotkeyAction::ConvertLine => ConversionMode::LayoutLine,
+        HotkeyAction::InvertCase => ConversionMode::InvertCase,
+        HotkeyAction::Transliterate => ConversionMode::Transliterate,
+        HotkeyAction::ConvertClipboard => ConversionMode::ConvertClipboard,
+        HotkeyAction::AutoReplaceWord {
+            original,
+            replacement,
+            switch_layout,
+            record_undo,
+        } => ConversionMode::AutoReplace {
+            original,
+            replacement,
+            switch_layout,
+            record_undo,
+        },
+        HotkeyAction::UndoAutoSwitch => ConversionMode::UndoLastAutoSwitch,
+    };
+
+    replacer::dispatch_job(frontmost, mode);
 }

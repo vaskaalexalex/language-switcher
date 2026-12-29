@@ -1,14 +1,26 @@
-use crate::macos::objc::{
-    AutoreleasePool, CGFloat, Id, NIL, NO, NSInteger, YES, class_addMethod, cls, msg0, msg1,
-    msg2, msg3, nsstring, objc_allocateClassPair, objc_registerClassPair, release, retain, sel,
+use crate::macos::cf::{
+    CFDictionaryRef, CFNotificationCenterAddObserver, CFNotificationCenterGetDistributedCenter,
+    CFNotificationCenterRef, CFStringRef, cfstring_from_str,
 };
-use crate::services::{app_version, diagnostics, logger, preferences, updater};
+use crate::macos::objc::{
+    AutoreleasePool, CGFloat, Id, NIL, NO, NSInteger, YES, class_addMethod, cls, msg0, msg1, msg2,
+    msg3, nsstring, objc_allocateClassPair, objc_registerClassPair, release, retain, sel,
+};
+use crate::services::{
+    app_version, clipboard_history, diagnostics, input_source, logger, preferences, updater,
+};
+use crate::services::preferences::MenuBarStyle;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::OnceLock;
 
 pub struct StatusCallbacks {
     pub on_convert: fn(),
+    pub on_convert_line: fn(),
+    pub on_invert_case: fn(),
+    pub on_transliterate: fn(),
+    pub on_convert_clipboard: fn(),
     pub on_open_settings: fn(),
     pub on_open_accessibility: fn(),
     pub on_quit: fn(),
@@ -32,7 +44,14 @@ fn target_class() -> Id {
         let c = objc_allocateClassPair(superclass, c"LSStatusItemTarget".as_ptr(), 0);
         class_addMethod(c, sel(c"menuWillOpen:"), menu_will_open as *const c_void, c"v@:@".as_ptr());
         class_addMethod(c, sel(c"toggleEnabled:"), toggle_enabled as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"toggleAutoSwitch:"), toggle_auto_switch as *const c_void, c"v@:@".as_ptr());
         class_addMethod(c, sel(c"handleConvert:"), handle_convert as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleConvertLine:"), handle_convert_line as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleInvertCase:"), handle_invert_case as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleTransliterate:"), handle_transliterate as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleConvertClipboard:"), handle_convert_clipboard as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleClipboardItem:"), handle_clipboard_item as *const c_void, c"v@:@".as_ptr());
+        class_addMethod(c, sel(c"handleClearClipboardHistory:"), handle_clear_clipboard_history as *const c_void, c"v@:@".as_ptr());
         class_addMethod(c, sel(c"handleOpenSettings:"), handle_open_settings as *const c_void, c"v@:@".as_ptr());
         class_addMethod(c, sel(c"handleCheckForUpdates:"), handle_check_updates as *const c_void, c"v@:@".as_ptr());
         class_addMethod(c, sel(c"handleOpenAccessibility:"), handle_open_accessibility as *const c_void, c"v@:@".as_ptr());
@@ -52,20 +71,6 @@ pub fn install(callbacks: StatusCallbacks) {
         let item: Id = msg1(bar, sel(c"statusItemWithLength:"), -1.0 as CGFloat);
         let item = retain(item);
 
-        let button: Id = msg0(item, sel(c"button"));
-        if !button.is_null() {
-            let img: Id = msg2(
-                cls(c"NSImage"),
-                sel(c"imageWithSystemSymbolName:accessibilityDescription:"),
-                nsstring("arrow.left.arrow.right"),
-                nsstring("LanguageSwitcher"),
-            );
-            if !img.is_null() {
-                let _: () = msg1(img, sel(c"setTemplate:"), YES);
-                let _: () = msg1(button, sel(c"setImage:"), img);
-            }
-        }
-
         let t_alloc: Id = msg0(target_class(), sel(c"alloc"));
         let target: Id = msg0(t_alloc, sel(c"init"));
 
@@ -83,8 +88,83 @@ pub fn install(callbacks: StatusCallbacks) {
                 callbacks,
             });
         });
+
+        let center = CFNotificationCenterGetDistributedCenter();
+        let notif_name =
+            cfstring_from_str("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged");
+        CFNotificationCenterAddObserver(
+            center,
+            ptr::null(),
+            input_source_changed_cb,
+            notif_name.as_ptr(),
+            ptr::null(),
+            4,
+        );
     }
+    update_indicator();
     refresh();
+}
+
+extern "C" fn input_source_changed_cb(
+    _center: CFNotificationCenterRef,
+    _observer: *mut c_void,
+    _name: CFStringRef,
+    _object: *const c_void,
+    _user_info: CFDictionaryRef,
+) {
+    update_indicator();
+}
+
+pub fn update_indicator() {
+    let _pool = AutoreleasePool::new();
+    STATUS_STATE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return;
+        };
+        unsafe {
+            let button: Id = msg0(state.status_item, sel(c"button"));
+            if button.is_null() {
+                return;
+            }
+            match preferences::menu_bar_style() {
+                MenuBarStyle::Icon => {
+                    let img: Id = msg2(
+                        cls(c"NSImage"),
+                        sel(c"imageWithSystemSymbolName:accessibilityDescription:"),
+                        nsstring("arrow.left.arrow.right"),
+                        nsstring("LanguageSwitcher"),
+                    );
+                    if !img.is_null() {
+                        let _: () = msg1(img, sel(c"setTemplate:"), YES);
+                        let _: () = msg1(button, sel(c"setImage:"), img);
+                    }
+                    let _: () = msg1(button, sel(c"setTitle:"), nsstring(""));
+                }
+                MenuBarStyle::Text => {
+                    let prefix = input_source::current_language_prefix().unwrap_or_else(|| "en".to_string());
+                    let label = match prefix.as_str() {
+                        "ru" => "RU",
+                        other => {
+                            if other.eq_ignore_ascii_case("en") {
+                                "EN"
+                            } else {
+                                "AB"
+                            }
+                        }
+                    };
+                    let _: () = msg1(button, sel(c"setImage:"), NIL);
+                    let _: () = msg1(button, sel(c"setTitle:"), nsstring(label));
+                }
+                MenuBarStyle::Flag => {
+                    let prefix = input_source::current_language_prefix().unwrap_or_else(|| "en".to_string());
+                    let flag = if prefix == "ru" { "🇷🇺" } else { "🇺🇸" };
+                    let _: () = msg1(button, sel(c"setImage:"), NIL);
+                    let _: () = msg1(button, sel(c"setTitle:"), nsstring(flag));
+                }
+            }
+        }
+    });
 }
 
 pub fn refresh() {
@@ -108,10 +188,81 @@ pub fn refresh() {
                 if preferences::is_enabled() { 1 as NSInteger } else { 0 as NSInteger },
             );
             add_and_release(menu, enabled_item);
+
+            let auto_item = make_item("Auto-Switch", Some(sel(c"toggleAutoSwitch:")), "", state.target);
+            let _: () = msg1(
+                auto_item,
+                sel(c"setState:"),
+                if preferences::auto_switch() { 1 as NSInteger } else { 0 as NSInteger },
+            );
+            add_and_release(menu, auto_item);
+
             add_separator(menu);
 
             let convert = make_item("Convert Last Word", Some(sel(c"handleConvert:")), "", state.target);
             add_and_release(menu, convert);
+
+            let convert_root = make_item("Convert More", None, "", NIL);
+            let convert_menu_alloc: Id = msg0(cls(c"NSMenu"), sel(c"alloc"));
+            let convert_menu: Id = msg0(convert_menu_alloc, sel(c"init"));
+            add_and_release(
+                convert_menu,
+                make_item("Convert Last Line (⌃⌥L)", Some(sel(c"handleConvertLine:")), "", state.target),
+            );
+            add_and_release(
+                convert_menu,
+                make_item("Invert Case / Fix Caps (⌃⌥R)", Some(sel(c"handleInvertCase:")), "", state.target),
+            );
+            add_and_release(
+                convert_menu,
+                make_item("Transliterate RU ⇄ Lat (⌃⌥T)", Some(sel(c"handleTransliterate:")), "", state.target),
+            );
+            add_and_release(
+                convert_menu,
+                make_item("Convert Clipboard (⌃⌥C)", Some(sel(c"handleConvertClipboard:")), "", state.target),
+            );
+            let _: () = msg1(convert_root, sel(c"setSubmenu:"), convert_menu);
+            release(convert_menu);
+            add_and_release(menu, convert_root);
+
+            if preferences::clipboard_history() {
+                let hist_root = make_item("Clipboard History", None, "", NIL);
+                let hist_alloc: Id = msg0(cls(c"NSMenu"), sel(c"alloc"));
+                let hist_menu: Id = msg0(hist_alloc, sel(c"init"));
+                let _: () = msg1(hist_menu, sel(c"setAutoenablesItems:"), NO);
+                let entries = clipboard_history::entries();
+                if entries.is_empty() {
+                    let empty = make_item("(empty)", None, "", NIL);
+                    let _: () = msg1(empty, sel(c"setEnabled:"), NO);
+                    add_and_release(hist_menu, empty);
+                } else {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let label = clipboard_history::preview_label(entry);
+                        let it = make_item(
+                            &label,
+                            Some(sel(c"handleClipboardItem:")),
+                            "",
+                            state.target,
+                        );
+                        let _: () = msg1(it, sel(c"setTag:"), idx as NSInteger);
+                        add_and_release(hist_menu, it);
+                    }
+                    add_separator(hist_menu);
+                    add_and_release(
+                        hist_menu,
+                        make_item(
+                            "Clear History",
+                            Some(sel(c"handleClearClipboardHistory:")),
+                            "",
+                            state.target,
+                        ),
+                    );
+                }
+                let _: () = msg1(hist_root, sel(c"setSubmenu:"), hist_menu);
+                release(hist_menu);
+                add_and_release(menu, hist_root);
+            }
+
             add_separator(menu);
 
             if !(state.callbacks.is_running)() {
@@ -212,11 +363,55 @@ extern "C" fn toggle_enabled(_this: Id, _cmd: Id, _sender: Id) {
     refresh();
 }
 
+extern "C" fn toggle_auto_switch(_this: Id, _cmd: Id, _sender: Id) {
+    preferences::toggle_auto_switch();
+    refresh();
+}
+
 extern "C" fn handle_convert(_this: Id, _cmd: Id, _sender: Id) {
     let cb = STATUS_STATE.with(|c| c.borrow().as_ref().map(|s| s.callbacks.on_convert));
     if let Some(f) = cb {
         f();
     }
+}
+
+extern "C" fn handle_convert_line(_this: Id, _cmd: Id, _sender: Id) {
+    let cb = STATUS_STATE.with(|c| c.borrow().as_ref().map(|s| s.callbacks.on_convert_line));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+extern "C" fn handle_invert_case(_this: Id, _cmd: Id, _sender: Id) {
+    let cb = STATUS_STATE.with(|c| c.borrow().as_ref().map(|s| s.callbacks.on_invert_case));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+extern "C" fn handle_transliterate(_this: Id, _cmd: Id, _sender: Id) {
+    let cb = STATUS_STATE.with(|c| c.borrow().as_ref().map(|s| s.callbacks.on_transliterate));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+extern "C" fn handle_convert_clipboard(_this: Id, _cmd: Id, _sender: Id) {
+    let cb = STATUS_STATE.with(|c| c.borrow().as_ref().map(|s| s.callbacks.on_convert_clipboard));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+extern "C" fn handle_clipboard_item(_this: Id, _cmd: Id, sender: Id) {
+    let tag: NSInteger = unsafe { msg0(sender, sel(c"tag")) };
+    if tag >= 0 {
+        clipboard_history::restore_entry(tag as usize);
+    }
+}
+
+extern "C" fn handle_clear_clipboard_history(_this: Id, _cmd: Id, _sender: Id) {
+    clipboard_history::clear();
 }
 
 extern "C" fn handle_open_settings(_this: Id, _cmd: Id, _sender: Id) {

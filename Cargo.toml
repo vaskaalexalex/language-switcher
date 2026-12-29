@@ -1,6 +1,6 @@
 [package]
 name = "language-switcher"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Lightweight macOS menu-bar app that fixes text typed in the wrong keyboard layout (EN <-> RU) with a single Option tap"
 

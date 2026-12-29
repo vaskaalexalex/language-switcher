@@ -97,6 +97,30 @@ pub fn defaults_set_bool(key: &str, value: bool) {
     };
 }
 
+pub fn defaults_string(key: &str) -> Option<String> {
+    let _pool = AutoreleasePool::new();
+    let s: Id = unsafe {
+        msg1(
+            standard_user_defaults(),
+            sel(c"stringForKey:"),
+            nsstring(key),
+        )
+    };
+    nsstring_to_string(s)
+}
+
+pub fn defaults_set_string(key: &str, value: &str) {
+    let _pool = AutoreleasePool::new();
+    let _: () = unsafe {
+        msg2(
+            standard_user_defaults(),
+            sel(c"setObject:forKey:"),
+            nsstring(value),
+            nsstring(key),
+        )
+    };
+}
+
 pub fn defaults_string_array(key: &str) -> Vec<String> {
     let _pool = AutoreleasePool::new();
     let arr: Id = unsafe {

@@ -10,8 +10,17 @@ pub type CFBooleanRef = *const c_void;
 pub type CFMachPortRef = *mut c_void;
 pub type CFRunLoopRef = *mut c_void;
 pub type CFRunLoopSourceRef = *mut c_void;
+pub type CFNotificationCenterRef = *mut c_void;
 pub type CFIndex = isize;
 pub type CFStringEncoding = u32;
+
+pub type CFNotificationCallback = extern "C" fn(
+    center: CFNotificationCenterRef,
+    observer: *mut c_void,
+    name: CFStringRef,
+    object: *const c_void,
+    user_info: CFDictionaryRef,
+);
 
 pub const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
 
@@ -87,6 +96,15 @@ unsafe extern "C" {
     pub fn CFRunLoopGetMain() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
+    pub fn CFNotificationCenterAddObserver(
+        center: CFNotificationCenterRef,
+        observer: *const c_void,
+        callback: CFNotificationCallback,
+        name: CFStringRef,
+        object: *const c_void,
+        suspension_behavior: CFIndex,
+    );
 }
 
 pub struct CfOwned(CFTypeRef);

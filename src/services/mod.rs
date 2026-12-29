@@ -1,4 +1,5 @@
 pub mod app_version;
+pub mod clipboard_history;
 pub mod diagnostics;
 pub mod frontmost_app;
 pub mod input_source;
@@ -6,4 +7,5 @@ pub mod installer;
 pub mod logger;
 pub mod login_item;
 pub mod preferences;
+pub mod sound;
 pub mod updater;

@@ -2,9 +2,11 @@ use crate::macos::appkit::{self, FrontmostAppInfo, SavedPasteboardItem};
 use crate::macos::ax;
 use crate::macos::cf::{CFRange, CfOwned};
 use crate::macos::objc::AutoreleasePool;
-use crate::services::{frontmost_app, input_source, logger, preferences};
-use crate::text::{keyboard_synth, layout_converter};
-use std::sync::OnceLock;
+use crate::services::{frontmost_app, input_source, logger, preferences, sound};
+use crate::text::{case_and_translit, keyboard_synth, layout_converter};
+use crate::ui::hud;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -12,6 +14,69 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn is_busy() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Debug)]
+struct LastAutoSwitch {
+    original: String,
+    converted: String,
+    at: Instant,
+}
+
+struct AutoSwitchMemory {
+    last: Option<LastAutoSwitch>,
+    session_exceptions: HashSet<String>,
+}
+
+fn auto_memory() -> &'static Mutex<AutoSwitchMemory> {
+    static MEM: OnceLock<Mutex<AutoSwitchMemory>> = OnceLock::new();
+    MEM.get_or_init(|| {
+        Mutex::new(AutoSwitchMemory {
+            last: None,
+            session_exceptions: HashSet::new(),
+        })
+    })
+}
+
+pub fn has_recent_auto_switch() -> bool {
+    auto_memory()
+        .lock()
+        .ok()
+        .and_then(|g| g.last.as_ref().map(|l| l.at.elapsed() < Duration::from_secs(3)))
+        .unwrap_or(false)
+}
+
+pub fn extend_with_session_exceptions(out: &mut Vec<String>) {
+    if let Ok(guard) = auto_memory().lock() {
+        for word in &guard.session_exceptions {
+            out.push(word.clone());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConversionMode {
+    Layout,
+    LayoutLine,
+    InvertCase,
+    Transliterate,
+    ConvertClipboard,
+    AutoReplace {
+        original: String,
+        replacement: String,
+        switch_layout: bool,
+        record_undo: bool,
+    },
+    UndoLastAutoSwitch,
+}
+
+struct ConversionJob {
+    frontmost: FrontmostAppInfo,
+    mode: ConversionMode,
+}
 
 struct BusyGuard;
 
@@ -45,17 +110,40 @@ impl Drop for PasteboardSession {
     }
 }
 
-fn worker_tx() -> &'static Sender<FrontmostAppInfo> {
-    static TX: OnceLock<Sender<FrontmostAppInfo>> = OnceLock::new();
+fn worker_tx() -> &'static Sender<ConversionJob> {
+    static TX: OnceLock<Sender<ConversionJob>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<FrontmostAppInfo>();
+        let (tx, rx) = mpsc::channel::<ConversionJob>();
         let _ = thread::Builder::new()
             .name("ls-replacer".to_string())
             .spawn(move || {
-                while let Ok(frontmost) = rx.recv() {
+                while let Ok(job) = rx.recv() {
                     let _busy = BusyGuard;
                     let _pool = AutoreleasePool::new();
-                    run_conversion(frontmost);
+                    match job.mode {
+                        ConversionMode::Layout => run_conversion(job.frontmost, TextTransform::Layout),
+                        ConversionMode::InvertCase => {
+                            run_conversion(job.frontmost, TextTransform::InvertCase)
+                        }
+                        ConversionMode::Transliterate => {
+                            run_conversion(job.frontmost, TextTransform::Transliterate)
+                        }
+                        ConversionMode::LayoutLine => run_line_conversion(job.frontmost),
+                        ConversionMode::ConvertClipboard => run_clipboard_conversion(),
+                        ConversionMode::AutoReplace {
+                            original,
+                            replacement,
+                            switch_layout,
+                            record_undo,
+                        } => run_auto_replace(
+                            job.frontmost,
+                            &original,
+                            &replacement,
+                            switch_layout,
+                            record_undo,
+                        ),
+                        ConversionMode::UndoLastAutoSwitch => run_undo_auto_switch(job.frontmost),
+                    }
                 }
             });
         tx
@@ -63,12 +151,37 @@ fn worker_tx() -> &'static Sender<FrontmostAppInfo> {
 }
 
 pub fn convert_current_text_or_last_word(frontmost: FrontmostAppInfo) {
+    dispatch_job(frontmost, ConversionMode::Layout);
+}
+
+pub fn dispatch_job(frontmost: FrontmostAppInfo, mode: ConversionMode) {
     if BUSY.swap(true, Ordering::AcqRel) {
         logger::info("Busy, ignoring trigger");
         return;
     }
-    if worker_tx().send(frontmost).is_err() {
+    if worker_tx().send(ConversionJob { frontmost, mode }).is_err() {
         BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TextTransform {
+    Layout,
+    InvertCase,
+    Transliterate,
+}
+
+impl TextTransform {
+    fn apply(self, input: &str) -> String {
+        match self {
+            Self::Layout => layout_converter::convert(input),
+            Self::InvertCase => case_and_translit::invert_or_cycle_case(input),
+            Self::Transliterate => case_and_translit::transliterate(input),
+        }
+    }
+
+    fn switches_layout(self) -> bool {
+        matches!(self, Self::Layout)
     }
 }
 
@@ -201,7 +314,7 @@ enum SynthVerifyResult {
     Empty,
 }
 
-fn run_conversion(frontmost: FrontmostAppInfo) {
+fn run_conversion(frontmost: FrontmostAppInfo, transform: TextTransform) {
     let started = Instant::now();
     let app_id = frontmost
         .bundle_id
@@ -548,7 +661,7 @@ fn run_conversion(frontmost: FrontmostAppInfo) {
         return;
     }
 
-    let converted = layout_converter::convert(&selected);
+    let converted = transform.apply(&selected);
     logger::info(&format!("Converting: {selected:?} -> {converted:?}"));
 
     let replacement_target = if has_selection
@@ -747,8 +860,16 @@ fn run_conversion(frontmost: FrontmostAppInfo) {
         position_caret_after_replacement(element.as_ref(), replacement_target.as_ref(), &converted);
     }
 
-    if replacement_succeeded && preferences::switch_keyboard_layout() {
+    if replacement_succeeded && transform.switches_layout() && preferences::switch_keyboard_layout() {
         input_source::switch_to_match_from_worker(&converted);
+    }
+
+    if replacement_succeeded {
+        let to_cyr = converted.chars().any(layout_converter::is_cyrillic);
+        sound::play_switch_sound(to_cyr);
+        if transform.switches_layout() {
+            hud::show_message(if to_cyr { "RU".to_string() } else { "EN".to_string() });
+        }
     }
 
     drop(pb_session);
@@ -774,6 +895,206 @@ fn run_conversion(frontmost: FrontmostAppInfo) {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     logger::info(&format!("Conversion finished in {elapsed_ms:.0} ms"));
     logger::info(&summary.line());
+}
+
+fn run_clipboard_conversion() {
+    let Some(text) = appkit::pasteboard_string() else {
+        appkit::beep();
+        return;
+    };
+    if text.is_empty() {
+        appkit::beep();
+        return;
+    }
+    let converted = layout_converter::convert(&text);
+    let _ = appkit::pasteboard_set_string(&converted);
+    let to_cyr = converted.chars().any(layout_converter::is_cyrillic);
+    sound::play_switch_sound(to_cyr);
+    hud::show_message("Clipboard converted".to_string());
+    logger::info(&format!(
+        "Clipboard converted ({} chars)",
+        converted.chars().count()
+    ));
+}
+
+fn run_line_conversion(frontmost: FrontmostAppInfo) {
+    let element = ax::focused_element();
+    if let Some(ref el) = element {
+        let snapshot = ax::read_field_snapshot(el);
+        if ax::is_secure_subrole(snapshot.subrole.as_deref()) {
+            appkit::beep();
+            return;
+        }
+    }
+
+    let is_browser = frontmost_app::is_browser(&frontmost);
+    let mut pb_session = PasteboardSession::new();
+    let existing = clipboard_read(&mut pb_session, is_browser);
+    let text = if is_genuine_selection_probe(&existing) {
+        existing
+    } else {
+        keyboard_synth::select_to_line_start();
+        thread::sleep(Duration::from_millis(6));
+        clipboard_read(&mut pb_session, is_browser)
+    };
+
+    if text.is_empty() {
+        appkit::beep();
+        return;
+    }
+
+    let converted = layout_converter::convert(&text);
+    let _ = paste_replacement(
+        &mut pb_session,
+        &converted,
+        element.as_ref(),
+        None,
+        None,
+        Duration::from_millis(90),
+        false,
+    );
+    if preferences::switch_keyboard_layout() {
+        input_source::switch_to_match_from_worker(&converted);
+    }
+    let to_cyr = converted.chars().any(layout_converter::is_cyrillic);
+    sound::play_switch_sound(to_cyr);
+    hud::show_message(if to_cyr { "RU (line)".to_string() } else { "EN (line)".to_string() });
+    logger::info(&format!(
+        "Line converted ({} chars)",
+        converted.chars().count()
+    ));
+}
+
+fn run_auto_replace(
+    frontmost: FrontmostAppInfo,
+    original: &str,
+    replacement: &str,
+    switch_layout: bool,
+    record_undo: bool,
+) {
+    thread::sleep(Duration::from_millis(12));
+    let element = ax::focused_element();
+    let snapshot = element.as_ref().map(ax::read_field_snapshot);
+    if let Some(ref snap) = snapshot
+        && ax::is_secure_subrole(snap.subrole.as_deref())
+    {
+        return;
+    }
+
+    let is_electron = frontmost_app::is_electron(&frontmost);
+    let is_force_paste = frontmost_app::is_force_paste(&frontmost);
+    let is_rich_text = element
+        .as_ref()
+        .is_some_and(|el| !is_force_paste && ax::supports_attributed_text(el));
+    let uses_paste_pipeline = is_electron || is_force_paste || is_rich_text;
+
+    let ax_range = snapshot.as_ref().and_then(|s| s.selected_range);
+    let caret_pos = ax_range.map(|r| r.location + r.length);
+    let ax_full_text = snapshot.and_then(|s| s.value);
+
+    let ax_target = if !is_force_paste {
+        ax_full_text
+            .as_deref()
+            .and_then(|full| compute_token_target(full, caret_pos))
+    } else {
+        None
+    };
+
+    let mut replaced = false;
+
+    if !uses_paste_pipeline
+        && let (Some(el), Some(t), Some(full)) =
+            (element.as_ref(), ax_target.as_ref(), ax_full_text.as_deref())
+        && t.snippet == original
+    {
+        let (ok, _) = try_ax_value_replacement(el, full, t, replacement);
+        if ok {
+            let trailing_delta = caret_pos
+                .map(|c| (c - (t.start + t.length)).max(0))
+                .unwrap_or(1);
+            let new_caret = caret_position_after_replacement(t.start, replacement) + trailing_delta;
+            let _ = ax::set_selected_text_range(el, CFRange::new(new_caret, 0));
+            replaced = true;
+        }
+    }
+
+    if !replaced {
+        let mut pb_session = PasteboardSession::new();
+        pb_session.ensure_saved();
+        let steps = synth_selection_steps(original);
+        if steps == 0 {
+            return;
+        }
+        keyboard_synth::move_left();
+        thread::sleep(Duration::from_millis(2));
+        keyboard_synth::extend_selection_left_burst(steps);
+        let copied = copy_selection_plain();
+        if copied != original {
+            keyboard_synth::move_right();
+            keyboard_synth::move_right();
+            logger::info(&format!(
+                "Auto-replace verification mismatch (got={copied:?} expected={original:?}); aborted"
+            ));
+            return;
+        }
+        let expected_full = ax_target
+            .as_ref()
+            .filter(|t| t.snippet == original)
+            .zip(ax_full_text.as_deref())
+            .and_then(|(t, full)| planned_replacement(full, t.start, t.length, replacement));
+        let _ = paste_replacement(
+            &mut pb_session,
+            replacement,
+            element.as_ref(),
+            ax_full_text.as_deref(),
+            expected_full.as_deref(),
+            Duration::from_millis(120),
+            false,
+        );
+        keyboard_synth::move_right();
+        replaced = true;
+    }
+
+    if replaced {
+        if record_undo
+            && let Ok(mut guard) = auto_memory().lock()
+        {
+            guard.last = Some(LastAutoSwitch {
+                original: original.to_string(),
+                converted: replacement.to_string(),
+                at: Instant::now(),
+            });
+        }
+        if switch_layout && preferences::switch_keyboard_layout() {
+            input_source::switch_to_match_from_worker(replacement);
+        }
+        let to_cyr = replacement.chars().any(layout_converter::is_cyrillic);
+        sound::play_switch_sound(to_cyr);
+        hud::show_message(format!("{original} → {replacement}"));
+        logger::info(&format!("Auto-replaced {original:?} -> {replacement:?}"));
+    }
+}
+
+fn run_undo_auto_switch(frontmost: FrontmostAppInfo) {
+    let last = {
+        let Ok(mut guard) = auto_memory().lock() else {
+            return;
+        };
+        let Some(entry) = guard.last.take() else {
+            return;
+        };
+        if entry.at.elapsed() >= Duration::from_secs(3) {
+            return;
+        }
+        guard.session_exceptions.insert(entry.original.to_lowercase());
+        entry
+    };
+
+    logger::info(&format!(
+        "Undoing auto-switch {:?} -> {:?}",
+        last.converted, last.original
+    ));
+    run_auto_replace(frontmost, &last.converted, &last.original, true, false);
 }
 
 fn try_ax_value_replacement(

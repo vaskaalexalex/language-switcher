@@ -4,6 +4,15 @@ A tiny, ultra-fast pure-Rust macOS menu-bar app that fixes text typed in the wro
 
 - **With a selection** → converts the selection.
 - **Without a selection** → converts the word immediately to the left of the caret.
+- **Optional Punto Switcher suite (all OFF by default)** — keeps manual Option-tap mode unchanged out of the box, with opt-in toggles in Settings:
+  - **Auto-Switch while typing** (with 3-second `Esc` undo + per-session ignore)
+  - **Auto-fix accidental Caps Lock** (`пРИВЕТ` / `ПРивет` → `Привет`)
+  - **Auto-Replace snippets** (custom trigger → expansion pairs)
+  - **Word Rules** (never auto-switch list)
+  - **Extra conversion modes & hotkeys**: Convert Last Line (`⌃⌥L`), Invert Case / Fix Caps (`⌃⌥R`), Transliterate RU ⇄ Lat (`⌃⌥T`), Convert Clipboard (`⌃⌥C`) — also available anytime in *Menu Bar → Convert More*
+  - **Menu bar layout indicator**: Icon `⇄` (default), Text (`EN`/`RU`), or Flag (`🇺🇸`/`🇷🇺`)
+  - **In-memory Clipboard History** (last 20 items, skips blacklisted apps)
+  - **Native switch/typing sounds** and **floating switch HUD**
 - **Per-app exceptions** — disable the app in Terminal, password managers, etc.
 - **Runs at login by default** — enabled automatically the first time the app launches from `/Applications`. Toggle it off in Settings if you don't want it.
 - **Self-cleaning install** — when launched from a DMG, the app offers to install itself into `/Applications`, ejects the mounted volume, and trashes the downloaded `.dmg` on next launch.
